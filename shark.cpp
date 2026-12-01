@@ -54,7 +54,7 @@ enum Bound { TT_UPPER, TT_LOWER, TT_EXACT };
 enum Phase { MG, EG, PHASE_NB };
 enum Castle { CASTLE_WK = 0b0001, CASTLE_WQ = 0b0010, CASTLE_BK = 0b0100, CASTLE_BQ = 0b1000 };
 
-enum Square : int {
+enum Square {
 	SQ_A1, SQ_B1, SQ_C1, SQ_D1, SQ_E1, SQ_F1, SQ_G1, SQ_H1,
 	SQ_A2, SQ_B2, SQ_C2, SQ_D2, SQ_E2, SQ_F2, SQ_G2, SQ_H2,
 	SQ_A3, SQ_B3, SQ_C3, SQ_D3, SQ_E3, SQ_F3, SQ_G3, SQ_H3,
@@ -127,9 +127,7 @@ struct SOptions {
 
 }options;
 
-int factors[6] = {};
-
-const Move no_move{};
+int factors[6];
 int phase = 0;
 const int phaseVal[PT_NB] = { 0, 1, 1, 2, 4, 0 };
 const int insufVal[PT_NB] = { 5, 2, 3, 5, 5, 0 };
@@ -144,7 +142,7 @@ U64 ttMask;
 vector<TTEntry> tt;
 vector<TTEntryEval> ttEval;
 U64 keys[848];
-Stack ss[128]{};
+Stack stack[128]{};
 int historyCount = 0;
 U64 historyHash[1024]{};
 int hh[2][64][64];
@@ -164,14 +162,14 @@ const int bishop_deltas[4] = { 9, -9, 7, -7 };
 U64 bbFiles[8] = { FILE_A_BB, FILE_B_BB, FILE_C_BB, FILE_D_BB, FILE_E_BB, FILE_F_BB, FILE_G_BB, FILE_H_BB };
 U64 bbRanks[8] = { RANK_1_BB, RANK_2_BB, RANK_3_BB, RANK_4_BB, RANK_5_BB, RANK_6_BB, RANK_7_BB, RANK_8_BB };
 int boardCastle[64] = {
-	 7, 15, 15, 15,  3, 15, 15, 11,
+	13, 15, 15, 15, 12, 15, 15, 14,
 	15, 15, 15, 15, 15, 15, 15, 15,
 	15, 15, 15, 15, 15, 15, 15, 15,
 	15, 15, 15, 15, 15, 15, 15, 15,
 	15, 15, 15, 15, 15, 15, 15, 15,
 	15, 15, 15, 15, 15, 15, 15, 15,
 	15, 15, 15, 15, 15, 15, 15, 15,
-	13, 15, 15, 15, 12, 15, 15, 14
+	 7, 15, 15, 15,  3, 15, 15, 11
 };
 
 int mg_pawn_table[64] = {
@@ -327,7 +325,7 @@ int* eg_table[6] = {
 void UciCommand(string command);
 
 static inline void HHClear() { memset(hh, 0, sizeof(hh)); }
-static inline void SSClear() { memset(ss, 0, sizeof(ss)); }
+static inline void StackClear() { memset(stack, 0, sizeof(stack)); }
 static inline void TTClear() { memset(tt.data(), 0, sizeof(TTEntry) * tt.size()); }
 static inline void TTEvalClear() { memset(ttEval.data(), 0, sizeof(TTEntryEval) * ttEval.size()); }
 static inline int RankOf(int sq) { return sq >> 3; }
@@ -561,8 +559,8 @@ static auto MakeMove(Position& pos, const Move& move) {
 		pos.pieces[PAWN] ^= to;
 		pos.pieces[move.promo] ^= to;
 	}
-	FlipPosition(pos);
 	pos.castleFlags &= boardCastle[move.from] & boardCastle[move.to];
+	FlipPosition(pos);
 	return !IsAttacked(pos, (int)LSB(pos.color[1] & pos.pieces[KING]), false);
 }
 
@@ -619,12 +617,10 @@ static int GenerateMoves(const Position& pos, Move* const movelist, const bool o
 	GeneratePieceMoves(movelist, num_moves, pos, ROOK, to_mask, RookAttack);
 	GeneratePieceMoves(movelist, num_moves, pos, QUEEN, to_mask, RookAttack);
 	GeneratePieceMoves(movelist, num_moves, pos, KING, to_mask, KingAttack);
-	if (!only_captures && (pos.castleFlags & CASTLE_WK) && !(all & 0x60ULL) && !IsAttacked(pos, SQ_E1) && !IsAttacked(pos, SQ_F1)) {
-		AddMove(movelist, num_moves, 4, 6);
-	}
-	if (!only_captures && (pos.castleFlags & CASTLE_WQ) && !(all & 0xEULL) && !IsAttacked(pos, SQ_E1) && !IsAttacked(pos, SQ_D1)) {
-		AddMove(movelist, num_moves, 4, 2);
-	}
+	if (!only_captures && (pos.castleFlags & CASTLE_WK) && !(all & 0x60ULL) && !IsAttacked(pos, SQ_E1) && !IsAttacked(pos, SQ_F1))
+		AddMove(movelist, num_moves, SQ_E1, SQ_G1);
+	if (!only_captures && (pos.castleFlags & CASTLE_WQ) && !(all & 0xEULL) && !IsAttacked(pos, SQ_E1) && !IsAttacked(pos, SQ_D1))
+		AddMove(movelist, num_moves, SQ_E1, SQ_C1);
 	return num_moves;
 }
 
@@ -663,7 +659,8 @@ static U64 GetHash(const Position& pos) {
 	}
 	if (pos.ep)
 		hash ^= keys[12 * 64 + LSB(pos.ep)];
-	hash ^= keys[13 * 64 + pos.castleFlags];
+	if (pos.castleFlags)
+		hash ^= keys[13 * 64 + pos.castleFlags];
 	return hash;
 }
 
@@ -997,7 +994,7 @@ static void PrintInfo(Position& pos, int depth, int score) {
 	cout << " time " << GetTimeMs() - info.timeStart;
 	cout << " nodes " << info.nodes;
 	cout << " hashfull " << Permill() << " pv";
-	PrintPv(pos, ss[0].move);
+	PrintPv(pos, stack[0].move);
 	cout << endl;
 }
 
@@ -1024,7 +1021,7 @@ static S16 SearchAlpha(Position& pos, int alpha, int beta, int depth, int ply, b
 	if (alpha >= beta)
 		return alpha;
 	const U64 hash = GetHash(pos);
-	const int staticEval = ss[ply].score = EvalHash(pos, hash);
+	const int staticEval = stack[ply].score = EvalHash(pos, hash);
 	if (ply >= MAX_PLY - 1)
 		return staticEval;
 	const bool inCheck = IsAttacked(pos, (int)LSB(pos.color[0] & pos.pieces[KING]));
@@ -1032,15 +1029,15 @@ static S16 SearchAlpha(Position& pos, int alpha, int beta, int depth, int ply, b
 		depth = max(1, depth + 1);
 	bool inQuiescence = depth < 1;
 	if (ply && !inQuiescence) {
-		if (!(pos.pieces[PAWN] | pos.pieces[ROOK] | pos.pieces[QUEEN]) && COUNT(pos.pieces[BISHOP] | pos.pieces[KNIGHT]) <2)
+		if (!(pos.pieces[PAWN] | pos.pieces[ROOK] | pos.pieces[QUEEN]) && COUNT(pos.pieces[BISHOP] | pos.pieces[KNIGHT]) < 2)
 			return 0;
 		if (pos.move50 > 99 || IsRepetition(pos, hash))
 			return 0;
 	}
 	int ttScore = 0;
 	TTEntry& ttEntry = tt[hash & ttMask];
-	ss[ply +1].move.move = 0;
-	Move ttMove = ss[ply+1].move;
+	stack[ply + 1].move.move = 0;
+	Move ttMove = stack[ply + 1].move;
 	bool inPv = beta - alpha > 1;
 	if (ttEntry.hash == hash) {
 		ttMove = ttEntry.move;
@@ -1058,7 +1055,7 @@ static S16 SearchAlpha(Position& pos, int alpha, int beta, int depth, int ply, b
 		if (alpha >= beta)
 			return beta;
 	}
-	const int improving = ply > 1 && staticEval > ss[ply - 2].score;
+	const int improving = ply > 1 && staticEval > stack[ply - 2].score;
 	if (ply && !inQuiescence && !inCheck && !inPv) {
 
 		// Reverse futility pruning
@@ -1095,9 +1092,9 @@ static S16 SearchAlpha(Position& pos, int alpha, int beta, int depth, int ply, b
 			scoreList[j] = BIT(62);
 		else if (ptDes != PT_NB)
 			scoreList[j] = BIT(54) + ptDes * 10 - ptSou;
-		else if (m.move == ss[ply].killer1.move)
+		else if (m.move == stack[ply].killer1.move)
 			scoreList[j] = BIT(49);
-		else if (m.move == ss[ply].killer2.move)
+		else if (m.move == stack[ply].killer2.move)
 			scoreList[j] = BIT(48);
 		else
 			scoreList[j] = hh[pos.flipped][m.from][m.to];
@@ -1130,8 +1127,8 @@ static S16 SearchAlpha(Position& pos, int alpha, int beta, int depth, int ply, b
 		else {
 			int r = LINEAR_REDUCTION[min(63, depth)][min(63, legalCount)];
 			const int givesCheck = IsAttacked(npos, LSB(npos.color[0] & npos.pieces[KING]), 1);
-			if (inPv)
-				r--;
+			if (!inPv)
+				r++;
 			if (inCheck || givesCheck)
 				r--;
 			if (gain)
@@ -1153,14 +1150,14 @@ static S16 SearchAlpha(Position& pos, int alpha, int beta, int depth, int ply, b
 		if (alpha < score) {
 			alpha = score;
 			ttFlag = TT_EXACT;
-			ss[ply].move.move = move.move;
+			stack[ply].move.move = move.move;
 			if (!ply && info.post)
 				PrintInfo(pos, depth, score);
 			if (alpha >= beta) {
 				ttFlag = TT_LOWER;
 				if (!gain) {
-					ss[ply].killer2.move = ss[ply].killer1.move;
-					ss[ply].killer1.move = move.move;
+					stack[ply].killer2.move = stack[ply].killer1.move;
+					stack[ply].killer1.move = move.move;
 					int bonus = depth * depth;
 					hh[pos.flipped][move.from][move.to] +=
 						bonus - bonus * hh[pos.flipped][move.from][move.to] / 512;
@@ -1179,8 +1176,8 @@ static S16 SearchAlpha(Position& pos, int alpha, int beta, int depth, int ply, b
 	if (info.stop)
 		return 0;
 	ttEntry.hash = hash;
-	if (ss[ply].move.move)
-		ttEntry.move.move = ss[ply].move.move;
+	if (stack[ply].move.move)
+		ttEntry.move.move = stack[ply].move.move;
 	ttEntry.depth = max(0, depth);
 	ttEntry.score = ScoreToTT(best_score, ply);
 	ttEntry.flag = ttFlag;
@@ -1191,7 +1188,7 @@ static S16 SearchAlpha(Position& pos, int alpha, int beta, int depth, int ply, b
 
 static int SearchIteratively(Position& pos) {
 	HHClear();
-	SSClear();
+	StackClear();
 	TTClear();
 	int score = 0;
 	int alpha = -MATE;
@@ -1221,7 +1218,7 @@ static int SearchIteratively(Position& pos) {
 			break;
 	}
 	if (info.post)
-		cout << "bestmove " << MoveToStr(ss[0].move, pos.flipped) << endl << flush;
+		cout << "bestmove " << MoveToStr(stack[0].move, pos.flipped) << endl << flush;
 	return score;
 }
 
@@ -1258,8 +1255,8 @@ static void SetFen(Position& pos, const string& fen) {
 				: (c == 'r' || c == 'R') ? ROOK
 				: (c == 'q' || c == 'Q') ? QUEEN
 				: KING;
-			pos.color[side] ^= 1ULL << i;
-			pos.pieces[piece] ^= 1ULL << i;
+			pos.color[side] ^= BIT(i);
+			pos.pieces[piece] ^= BIT(i);
 			i++;
 		}
 	}
@@ -1299,10 +1296,9 @@ static void UciBench(Position& pos) {
 	S64 elapsed = 0;
 	while (elapsed < 8000) {
 		++info.depthLimit;
-		int score = SearchIteratively(pos);
+		SearchIteratively(pos);
 		elapsed = GetTimeMs() - info.timeStart;
-		printf("%2d. %8llu %12llu %8d", info.depthLimit, elapsed, info.nodes, score);
-		PrintPv(pos, ss[0].move);
+		printf("%2d. %8llu %12llu", info.depthLimit, elapsed, info.nodes);
 		cout << endl;
 	}
 	PrintSummary(elapsed, info.nodes);
@@ -1314,8 +1310,7 @@ static void UciPerformance(Position& pos) {
 	PrintPerformanceHeader();
 	int depth = 0;
 	SetFen(pos, START_FEN);
-	while (GetTimeMs() - info.timeStart < 4000)
-	{
+	while (GetTimeMs() - info.timeStart < 4000) {
 		info.nodes = 0;
 		info.timeStart = GetTimeMs();
 		PerftDriver(pos, depth++);
